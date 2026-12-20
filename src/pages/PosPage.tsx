@@ -5,6 +5,8 @@ import {
   WALK_IN_CUSTOMER,
   type Customer,
   type Product,
+  type ProductBarcode,
+  type ProductBatch,
   type Role,
   type StoreSettings,
   type User,
@@ -15,14 +17,25 @@ import {
   getCustomers,
   getProducts,
   getSettings,
+  type BarcodeLookupResult,
 } from '@/services/mockApi';
-import { formatVND } from '@/lib/format';
+import { formatQty, formatVND } from '@/lib/format';
 import ProductGrid from '@/components/pos/ProductGrid';
 import CustomerSelector from '@/components/pos/CustomerSelector';
 import LineItems from '@/components/pos/LineItems';
-import PaymentSection from '@/components/pos/PaymentSection';
+import PaymentSection, { createPaymentLine } from '@/components/pos/PaymentSection';
 import ReceiptModal, { type ReceiptData } from '@/components/pos/ReceiptModal';
-import { emptyLine, type CartLine, type HeldOrder, type PaymentMethod } from '@/components/pos/types';
+import {
+  emptyLine,
+  getEffectiveUnitPrice,
+  getLineBaseQty,
+  getLineTotal,
+  getPackPrice,
+  makeLineKey,
+  type CartLine,
+  type HeldOrder,
+  type PaymentLine,
+} from '@/components/pos/types';
 import { ErrorBanner } from '@/components/AsyncState';
 import { useToast } from '@/components/Toast';
 
@@ -30,6 +43,10 @@ const MAX_HELD = 3;
 
 function newOrder(index: number): HeldOrder {
   return { label: `Đơn #${index + 1}`, lines: [], customerId: WALKIN_ID };
+}
+
+function roundQty(v: number): number {
+  return Math.round(v * 1000) / 1000;
 }
 
 export default function PosPage({
@@ -53,8 +70,7 @@ export default function PosPage({
   const [activeIdx, setActiveIdx] = useState(0);
   const [orderSeq, setOrderSeq] = useState(1);
   const [customer, setCustomer] = useState<Customer>(WALK_IN_CUSTOMER);
-  const [payment, setPayment] = useState<PaymentMethod>('Tiền mặt');
-  const [cashReceived, setCashReceived] = useState(0);
+  const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([createPaymentLine('Tiền mặt', 0)]);
   const [pointsInput, setPointsInput] = useState('');
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
@@ -92,52 +108,191 @@ export default function PosPage({
     setOrders((prev) => prev.map((o, i) => (i === activeIdx ? { ...o, lines: next } : o)));
   }
 
-  function addProduct(p: Product) {
+  function addProduct(
+    p: Product,
+    options?: { matchedBarcode?: BarcodeLookupResult['matchedBarcode']; batch?: ProductBatch | null },
+  ) {
     setPaymentError(null);
     setBarcodeError(null);
     const live = products.find((item) => item.id === p.id) ?? p;
-    const existing = lines.find((l) => l.product.id === live.id);
-    if (existing && existing.qty >= live.stock) {
-      showToast(`"${live.name}" chỉ còn ${live.stock} ${live.unit} trong kho`, 'info');
+    const barcodeObj = options?.matchedBarcode ?? null;
+    const batch = options?.batch ?? null;
+
+    const unitName = barcodeObj?.unit_name ?? live.unit;
+    const factor = barcodeObj?.conversion_factor ?? 1;
+    const key = makeLineKey(live.id, unitName, batch?.id);
+    const existing = lines.find((l) => l.lineKey === key);
+
+    const otherBaseQty = lines
+      .filter((l) => l.product.id === live.id)
+      .reduce((s, l) => s + getLineBaseQty(l), 0);
+
+    if (otherBaseQty + factor > live.stock + 1e-6) {
+      showToast(
+        `"${live.name}" chỉ còn ${formatQty(live.stock)} ${live.unit} (không đủ thêm ${unitName} ×${factor})`,
+        'info',
+      );
       return;
     }
+
+    if (batch && existing && getLineBaseQty({ qty: existing.qty + 1, conversion_factor: factor }) > batch.qty_on_hand + 1e-6) {
+      showToast(`Lô ${batch.batch_code} chỉ còn ${formatQty(batch.qty_on_hand)} ${live.unit}`, 'info');
+      return;
+    }
+
     setLines(
       existing
-        ? lines.map((l) => (l.product.id === live.id ? { ...l, product: live, qty: l.qty + 1 } : l))
-        : [...lines, emptyLine(live)],
+        ? lines.map((l) =>
+            l.lineKey === key
+              ? { ...l, product: live, qty: roundQty(l.qty + 1) }
+              : l,
+          )
+        : [...lines, emptyLine(live, barcodeObj, batch)],
     );
+
+    if (batch?.discount_percent_override) {
+      showToast(
+        `Đã chọn lô cận date ${batch.batch_code} — giảm ${batch.discount_percent_override}%`,
+        'info',
+      );
+    }
   }
 
-  function changeQty(productId: string, delta: number) {
-    const live = products.find((item) => item.id === productId);
+  function changeQty(lineKey: string, delta: number) {
+    const line = lines.find((l) => l.lineKey === lineKey);
+    if (!line) return;
+    const nextQty = roundQty(line.qty + delta);
+    if (nextQty <= 0) {
+      setLines(lines.filter((l) => l.lineKey !== lineKey));
+      return;
+    }
+    setLineQtyExact(lineKey, nextQty);
+  }
+
+  function setLineQtyExact(lineKey: string, nextQty: number) {
+    const target = lines.find((l) => l.lineKey === lineKey);
+    if (!target) return;
+    const live = products.find((item) => item.id === target.product.id) ?? target.product;
+    const otherBaseQty = lines
+      .filter((l) => l.product.id === live.id && l.lineKey !== lineKey)
+      .reduce((s, l) => s + getLineBaseQty(l), 0);
+    const nextBaseQty = roundQty(nextQty * target.conversion_factor);
+
+    if (otherBaseQty + nextBaseQty > live.stock + 1e-6) {
+      const maxAllowed = roundQty((live.stock - otherBaseQty) / target.conversion_factor);
+      showToast(`"${live.name}" chỉ còn tối đa ${formatQty(Math.max(0, maxAllowed))} ${target.unit_name}`, 'info');
+      return;
+    }
+
+    if (target.batch_id) {
+      const batch = (live.batches ?? []).find((b) => b.id === target.batch_id);
+      if (batch && nextBaseQty > batch.qty_on_hand + 1e-6) {
+        const maxForBatch = roundQty(batch.qty_on_hand / target.conversion_factor);
+        showToast(`Lô ${batch.batch_code} chỉ còn ${formatQty(Math.max(0, maxForBatch))} ${target.unit_name}`, 'info');
+        return;
+      }
+    }
+
+    setLines(lines.map((l) => (l.lineKey === lineKey ? { ...l, qty: roundQty(nextQty) } : l)));
+  }
+
+  function removeLine(lineKey: string) {
+    setLines(lines.filter((l) => l.lineKey !== lineKey));
+  }
+
+  function patchLine(
+    lineKey: string,
+    patch: Partial<Pick<CartLine, 'discount' | 'discount_percent_override' | 'note'>>,
+  ) {
+    setLines(lines.map((l) => (l.lineKey === lineKey ? { ...l, ...patch } : l)));
+  }
+
+  function changeLineUnit(lineKey: string, barcodeObj: ProductBarcode) {
+    const target = lines.find((l) => l.lineKey === lineKey);
+    if (!target) return;
+    const nextKey = makeLineKey(target.product.id, barcodeObj.unit_name, target.batch_id);
+    if (nextKey === lineKey) return;
+    const live = products.find((p) => p.id === target.product.id) ?? target.product;
+    const unit_price = getPackPrice(live, barcodeObj);
+
+    const nextBaseQty = roundQty(target.qty * barcodeObj.conversion_factor);
+    const otherBaseQty = lines
+      .filter((l) => l.product.id === live.id && l.lineKey !== lineKey)
+      .reduce((s, l) => s + getLineBaseQty(l), 0);
+    if (otherBaseQty + nextBaseQty > live.stock + 1e-6) {
+      showToast(
+        `"${live.name}" không đủ tồn để đổi sang ${barcodeObj.unit_name} (còn ${formatQty(live.stock)} ${live.unit})`,
+        'info',
+      );
+      return;
+    }
+
+    const dup = lines.find((l) => l.lineKey === nextKey);
+    if (dup) {
+      setLines(
+        lines
+          .filter((l) => l.lineKey !== lineKey)
+          .map((l) => (l.lineKey === nextKey ? { ...l, qty: roundQty(l.qty + target.qty) } : l)),
+      );
+      return;
+    }
+
     setLines(
-      lines
-        .map((l) => {
-          if (l.product.id !== productId) return l;
-          const nextQty = l.qty + delta;
-          if (delta > 0 && live && nextQty > live.stock) {
-            showToast(`"${live.name}" chỉ còn ${live.stock} ${live.unit} trong kho`, 'info');
-            return l;
-          }
-          return { ...l, qty: nextQty };
-        })
-        .filter((l) => l.qty > 0),
+      lines.map((l) =>
+        l.lineKey === lineKey
+          ? {
+              ...l,
+              lineKey: nextKey,
+              unit_name: barcodeObj.unit_name,
+              conversion_factor: barcodeObj.conversion_factor,
+              unit_price,
+              barcode_used: barcodeObj.barcode,
+            }
+          : l,
+      ),
     );
   }
 
-  function patchLine(productId: string, patch: Partial<Pick<CartLine, 'discount' | 'note'>>) {
-    setLines(lines.map((l) => (l.product.id === productId ? { ...l, ...patch } : l)));
+  function changeLineBatch(lineKey: string, batch: ProductBatch | null) {
+    const target = lines.find((l) => l.lineKey === lineKey);
+    if (!target) return;
+    const nextKey = makeLineKey(target.product.id, target.unit_name, batch?.id);
+    if (nextKey === lineKey) return;
+
+    const dup = lines.find((l) => l.lineKey === nextKey);
+    if (dup) {
+      setLines(
+        lines
+          .filter((l) => l.lineKey !== lineKey)
+          .map((l) => (l.lineKey === nextKey ? { ...l, qty: roundQty(l.qty + target.qty) } : l)),
+      );
+      return;
+    }
+
+    setLines(
+      lines.map((l) =>
+        l.lineKey === lineKey
+          ? {
+              ...l,
+              lineKey: nextKey,
+              batch_id: batch?.id,
+              batch_code: batch?.batch_code,
+              batch_expiry: batch?.expiry_date,
+              discount_percent_override: batch?.discount_percent_override ?? 0,
+            }
+          : l,
+      ),
+    );
   }
 
-  // Totals
-  const subtotal = lines.reduce((s, l) => s + l.product.sellPrice * l.qty, 0);
-  const discountTotal = lines.reduce((s, l) => s + l.discount, 0);
+  // Totals (taking batch discount_percent_override & line discount into account)
+  const subtotal = Math.round(lines.reduce((s, l) => s + getEffectiveUnitPrice(l) * l.qty, 0));
+  const discountTotal = Math.round(lines.reduce((s, l) => s + l.discount, 0));
   const afterLineDiscounts = Math.max(0, subtotal - discountTotal);
   const maxPoints = Math.floor(afterLineDiscounts / pointRate);
   const pointsUsedCount = Math.min(Math.max(0, Number(pointsInput) || 0), maxPoints, customer.points);
   const pointsUsedAmount = pointsUsedCount * pointRate;
   const total = Math.max(0, afterLineDiscounts - pointsUsedAmount);
-  const change = Math.max(0, cashReceived - total);
 
   // Held-order tabs
   const canAddOrder = orders.length < MAX_HELD;
@@ -152,6 +307,7 @@ export default function PosPage({
         : customers.find((c) => c.id === targetId) ?? WALK_IN_CUSTOMER;
     setCustomer(matched);
     setPointsInput('');
+    setPaymentLines([createPaymentLine('Tiền mặt', 0)]);
   }
 
   function holdAndNew() {
@@ -165,7 +321,7 @@ export default function PosPage({
     setOrderSeq(seq + 1);
     setActiveIdx(orders.length);
     setCustomer(WALK_IN_CUSTOMER);
-    setCashReceived(0);
+    setPaymentLines([createPaymentLine('Tiền mặt', 0)]);
     setPointsInput('');
   }
 
@@ -178,7 +334,7 @@ export default function PosPage({
       setOrders((prev) => prev.filter((_, i) => i !== idx));
       setActiveIdx((a) => (a >= idx && a > 0 ? a - 1 : a === idx ? 0 : a));
     }
-    setCashReceived(0);
+    setPaymentLines([createPaymentLine('Tiền mặt', 0)]);
     setPointsInput('');
   }
 
@@ -189,9 +345,25 @@ export default function PosPage({
     });
     setActiveIdx((a) => (a > 0 ? a - 1 : 0));
     setCustomer(WALK_IN_CUSTOMER);
-    setCashReceived(0);
+    setPaymentLines([createPaymentLine('Tiền mặt', 0)]);
     setPointsInput('');
     setPaymentError(null);
+  }
+
+  function buildOrderItems() {
+    return lines.map((l) => ({
+      productId: l.product.id,
+      name: l.unit_name !== l.product.unit ? `${l.product.name} (${l.unit_name})` : l.product.name,
+      qty: l.qty,
+      price: getEffectiveUnitPrice(l),
+      unit_name: l.unit_name,
+      conversion_factor: l.conversion_factor,
+      batch_id: l.batch_id,
+      batch_code: l.batch_code,
+      discount_percent_override: l.discount_percent_override || undefined,
+      discount: l.discount || undefined,
+      note: l.note || undefined,
+    }));
   }
 
   async function saveDraft() {
@@ -201,17 +373,10 @@ export default function PosPage({
       const created = await createOrder({
         customerId: customer.id,
         channel: 'POS',
-        items: lines.map((l) => ({
-          productId: l.product.id,
-          name: l.product.name,
-          qty: l.qty,
-          price: l.product.sellPrice,
-          discount: l.discount,
-          note: l.note,
-        })),
+        items: buildOrderItems(),
         discount: discountTotal,
         pointsUsedCount: 0,
-        payment,
+        payment: paymentLines[0]?.method ?? 'Tiền mặt',
         status: 'Chờ thanh toán',
         actorRole: role,
       });
@@ -226,32 +391,57 @@ export default function PosPage({
 
   async function checkout() {
     if (lines.length === 0 || submitting) return;
-    if (payment === 'Tiền mặt' && cashReceived < total) {
-      setPaymentError('Chưa đủ tiền mặt khách đưa — kiểm tra lại trước khi thanh toán');
+    const allocated = paymentLines.reduce((s, p) => s + Math.max(0, Math.round(p.amount || 0)), 0);
+    if (allocated < total) {
+      setPaymentError(`Chưa đủ tiền thanh toán — còn thiếu ${formatVND(total - allocated)}`);
       return;
     }
+
+    const activePayLines = paymentLines.filter((p) => p.amount > 0);
+    for (const p of activePayLines) {
+      if (p.method === 'Chuyển khoản/QR' && !p.transaction_ref.trim()) {
+        setPaymentError('Vui lòng nhập mã giao dịch VietQR (transaction_ref)');
+        return;
+      }
+    }
+
+    const creditTotal = activePayLines
+      .filter((p) => p.method === 'Ghi nợ')
+      .reduce((s, p) => s + Math.round(p.amount), 0);
+    if (creditTotal > 0) {
+      if (customer.id === WALKIN_ID) {
+        setPaymentError('Khách lẻ không thể ghi nợ — vui lòng chọn khách quen');
+        return;
+      }
+      if (customer.debt + creditTotal > customer.credit_limit) {
+        const rem = Math.max(0, customer.credit_limit - customer.debt);
+        setPaymentError(
+          `Vượt hạn mức ghi nợ của ${customer.name} (khả dụng ${formatVND(rem)})`,
+        );
+        return;
+      }
+    }
+
     setPaymentError(null);
     setSubmitting(true);
     try {
       const created = await createOrder({
         customerId: customer.id,
         channel: 'POS',
-        items: lines.map((l) => ({
-          productId: l.product.id,
-          name: l.product.name,
-          qty: l.qty,
-          price: l.product.sellPrice,
-          discount: l.discount,
-          note: l.note,
-        })),
+        items: buildOrderItems(),
         discount: discountTotal,
         pointsUsedCount,
-        payment,
-        cashReceived: payment === 'Tiền mặt' ? cashReceived : undefined,
+        payment: activePayLines[0]?.method ?? 'Tiền mặt',
+        payments: activePayLines.map((p) => ({
+          method: p.method,
+          amount: Math.round(p.amount),
+          transaction_ref: p.transaction_ref.trim() || undefined,
+        })),
         status: 'Hoàn tất',
         actorRole: role,
       });
 
+      const change = Math.max(0, allocated - created.total);
       setReceipt({
         orderId: created.id,
         lines,
@@ -262,8 +452,9 @@ export default function PosPage({
         pointsEarned: created.pointsEarned,
         total: created.total,
         method: created.payment,
-        cashReceived,
-        change: Math.max(0, cashReceived - created.total),
+        payments: created.payments,
+        cashReceived: allocated,
+        change,
         cashier: created.staffName,
         time: `${created.time} · ${created.date}`,
         settings,
@@ -275,7 +466,7 @@ export default function PosPage({
           : `Thanh toán đơn ${created.id} thành công — đã trừ tồn kho`,
       );
 
-      // Refresh live products & customers
+      // Refresh live products (stock & batches) & customers (points & debt)
       const [prods, custs] = await Promise.all([getProducts(), getCustomers()]);
       setProducts(prods);
       setCustomers(custs);
@@ -297,8 +488,8 @@ export default function PosPage({
     () =>
       orders.map((o) => ({
         ...o,
-        count: o.lines.reduce((s, l) => s + l.qty, 0),
-        amount: o.lines.reduce((s, l) => s + l.product.sellPrice * l.qty - l.discount, 0),
+        count: o.lines.length,
+        amount: o.lines.reduce((s, l) => s + getLineTotal(l), 0),
       })),
     [orders],
   );
@@ -307,7 +498,7 @@ export default function PosPage({
     <div className="space-y-3 h-full min-h-0 flex flex-col">
       {loadError && <ErrorBanner message={loadError} onRetry={loadPosData} />}
 
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.85fr)_minmax(340px,1fr)] gap-4 flex-1 min-h-0">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.85fr)_minmax(360px,1.05fr)] gap-4 flex-1 min-h-0">
         {/* LEFT: product workspace */}
         <div className="bg-white border border-slate-200 rounded-xl p-4 min-h-0 overflow-hidden">
           <ProductGrid
@@ -381,10 +572,18 @@ export default function PosPage({
 
           {/* Lines */}
           <div className="px-3 pt-3 flex-1 min-h-0 flex flex-col">
-            <LineItems lines={lines} onQty={changeQty} onRemove={(id) => changeQty(id, -999)} onPatch={patchLine} />
+            <LineItems
+              lines={lines}
+              onQty={changeQty}
+              onSetQty={setLineQtyExact}
+              onRemove={removeLine}
+              onPatch={patchLine}
+              onChangeUnit={changeLineUnit}
+              onChangeBatch={changeLineBatch}
+            />
           </div>
 
-          {/* Summary + payment */}
+          {/* Summary + multi-line payment */}
           <div className="border-t border-slate-200 p-3 space-y-2.5 shrink-0">
             <div className="space-y-1 text-sm">
               <div className="flex justify-between text-slate-500">
@@ -423,11 +622,13 @@ export default function PosPage({
             </div>
 
             <PaymentSection
-              method={payment}
-              onMethod={setPayment}
+              lines={paymentLines}
+              onChangeLines={(next) => {
+                setPaymentError(null);
+                setPaymentLines(next);
+              }}
               total={total}
-              cashReceived={cashReceived}
-              onCashReceived={setCashReceived}
+              customer={customer}
               error={paymentError}
             />
 

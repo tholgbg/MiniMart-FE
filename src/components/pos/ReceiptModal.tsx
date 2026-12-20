@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { X, Printer, Download, CheckCircle2, Store } from 'lucide-react';
-import type { CartLine, PaymentMethod } from './types';
-import { DEFAULT_SETTINGS, STORE_NAME, type Customer, type StoreSettings } from '@/data/mockData';
-import { formatVND } from '@/lib/format';
+import { getEffectiveUnitPrice, getLineTotal, type CartLine, type PaymentMethod } from './types';
+import { DEFAULT_SETTINGS, STORE_NAME, type Customer, type OrderPaymentRecord, type StoreSettings } from '@/data/mockData';
+import { formatQty, formatVND } from '@/lib/format';
 
 export interface ReceiptData {
   orderId: string;
@@ -14,6 +14,7 @@ export interface ReceiptData {
   pointsEarned: number;
   total: number;
   method: PaymentMethod;
+  payments?: OrderPaymentRecord[];
   cashReceived: number;
   change: number;
   cashier: string;
@@ -30,6 +31,7 @@ export default function ReceiptModal({
 }) {
   const [done, setDone] = useState(false);
   const st = data.settings ?? DEFAULT_SETTINGS;
+  const paymentRows = data.payments && data.payments.length > 0 ? data.payments : null;
 
   function handlePrint() {
     window.print();
@@ -85,26 +87,34 @@ export default function ReceiptModal({
 
             {/* Lines */}
             <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1.5">
-              {data.lines.map((l) => (
-                <div key={l.product.id}>
-                  <div className="flex justify-between">
-                    <span className="text-slate-800 truncate pr-2">{l.product.name}</span>
-                    <span className="tabular-nums text-slate-700 shrink-0">
-                      {l.qty} × {formatVND(l.product.sellPrice)}
-                    </span>
+              {data.lines.map((l) => {
+                const effPrice = getEffectiveUnitPrice(l);
+                const lineTotal = getLineTotal(l);
+                return (
+                  <div key={l.lineKey}>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-800 truncate">
+                        {l.product.name}
+                        {l.unit_name !== l.product.unit ? ` (${l.unit_name})` : ''}
+                      </span>
+                      <span className="tabular-nums text-slate-700 shrink-0">
+                        {formatQty(l.qty)} × {formatVND(effPrice)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-right gap-2">
+                      <span className="text-[11px] text-slate-400 truncate text-left">
+                        {l.batch_code ? `Lô ${l.batch_code}` : ''}
+                        {l.discount_percent_override > 0 ? ` (-${l.discount_percent_override}%)` : ''}
+                        {l.discount > 0 ? ` · Giảm ${formatVND(l.discount)}` : ''}
+                        {l.note ? ` · ${l.note}` : ''}
+                      </span>
+                      <span className="font-semibold text-slate-900 tabular-nums ml-auto">
+                        {formatVND(lineTotal)}
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex justify-between text-right gap-2">
-                    <span className="text-[11px] text-slate-400 truncate">
-                      {l.discount > 0 ? `Giảm: ${formatVND(l.discount)}` : ''}
-                      {l.discount > 0 && l.note ? ' · ' : ''}
-                      {l.note}
-                    </span>
-                    <span className="font-semibold text-slate-900 tabular-nums ml-auto">
-                      {formatVND(Math.max(0, l.product.sellPrice * l.qty - l.discount))}
-                    </span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Totals */}
@@ -131,23 +141,36 @@ export default function ReceiptModal({
               </div>
             </div>
 
-            {/* Payment */}
-            <div className="py-2.5 space-y-0.5 text-slate-600">
-              <div className="flex justify-between">
-                <span>Thanh toán</span>
-                <span>{data.method}</span>
-              </div>
-              {data.method === 'Tiền mặt' && (
+            {/* Payment breakdown (order_payments) */}
+            <div className="py-2.5 space-y-1 text-slate-600">
+              {paymentRows ? (
                 <>
-                  <div className="flex justify-between">
-                    <span>Tiền khách đưa</span>
-                    <span className="tabular-nums">{formatVND(data.cashReceived)}</span>
-                  </div>
-                  <div className="flex justify-between font-semibold text-slate-900">
-                    <span>Tiền thối lại</span>
-                    <span className="tabular-nums">{formatVND(data.change)}</span>
-                  </div>
+                  <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
+                    Chi tiết thanh toán ({paymentRows.length} dòng)
+                  </p>
+                  {paymentRows.map((p, idx) => (
+                    <div key={idx} className="space-y-0.5">
+                      <div className="flex justify-between">
+                        <span>{p.method}</span>
+                        <span className="tabular-nums font-medium text-slate-800">{formatVND(p.amount)}</span>
+                      </div>
+                      {p.transaction_ref && (
+                        <p className="text-[10px] font-mono text-sky-700">Ref: {p.transaction_ref}</p>
+                      )}
+                    </div>
+                  ))}
+                  {data.change > 0 && (
+                    <div className="flex justify-between font-semibold text-slate-900 pt-1 border-t border-dashed border-slate-200">
+                      <span>Tiền thối lại</span>
+                      <span className="tabular-nums">{formatVND(data.change)}</span>
+                    </div>
+                  )}
                 </>
+              ) : (
+                <div className="flex justify-between">
+                  <span>Thanh toán</span>
+                  <span>{data.method}</span>
+                </div>
               )}
               {data.pointsEarned > 0 && (
                 <div className="flex justify-between text-amber-700 text-xs pt-1">

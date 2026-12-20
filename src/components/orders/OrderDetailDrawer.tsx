@@ -1,6 +1,6 @@
 import { X, Printer, CircleDollarSign, History, ShieldAlert } from 'lucide-react';
 import type { Order, Role } from '@/data/mockData';
-import { formatVND } from '@/lib/format';
+import { formatQty, formatVND } from '@/lib/format';
 
 const STATUS_STYLE: Record<Order['status'], string> = {
   'Hoàn tất': 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -86,7 +86,10 @@ export default function OrderDetailDrawer({
                   <div className="min-w-0 pr-2">
                     <p className="text-slate-800 truncate">{item.name}</p>
                     <p className="text-[11px] text-slate-400 tabular-nums">
-                      {item.qty} × {formatVND(item.price)}
+                      {formatQty(item.qty)} × {formatVND(item.price)}
+                      {item.conversion_factor && item.conversion_factor > 1 ? ` (×${item.conversion_factor})` : ''}
+                      {item.batch_code ? ` · Lô ${item.batch_code}` : ''}
+                      {item.discount_percent_override ? ` (-${item.discount_percent_override}%)` : ''}
                     </p>
                   </div>
                   <span className="font-semibold text-slate-800 tabular-nums shrink-0">
@@ -144,6 +147,9 @@ export default function OrderDetailDrawer({
                     <div>
                       <p className="text-slate-800 font-medium">{p.method}</p>
                       <p className="text-[11px] text-slate-400">{p.note}</p>
+                      {p.transaction_ref && (
+                        <p className="text-[10px] font-mono text-sky-700 mt-0.5">Ref: {p.transaction_ref}</p>
+                      )}
                     </div>
                     <span className={`font-semibold tabular-nums ${p.amount < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
                       {p.amount < 0 ? `-${formatVND(-p.amount)}` : formatVND(p.amount)}

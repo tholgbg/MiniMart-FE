@@ -107,6 +107,22 @@ export const MOCK_SHIFT: ShiftInfo = {
 
 export type ProductLocation = 'Kho' | 'Kệ';
 
+export interface ProductBarcode {
+  barcode: string;
+  unit_name: string;
+  conversion_factor: number;
+  sell_price_override?: number;
+}
+
+export interface ProductBatch {
+  id: string;
+  batch_code: string;
+  product_id: string;
+  expiry_date: string; // YYYY-MM-DD
+  qty_on_hand: number;
+  discount_percent_override?: number;
+}
+
 export interface Product {
   id: string;
   sku: string;
@@ -120,6 +136,29 @@ export interface Product {
   location: ProductLocation;
   category: CategoryName;
   image: string;
+  /* PostgreSQL POS schema extensions */
+  is_weighable?: boolean;
+  is_pos_quick_key?: boolean;
+  quick_key_order?: number;
+  product_barcodes?: ProductBarcode[];
+  batches?: ProductBatch[];
+}
+
+export const REFERENCE_TODAY_ISO = '2026-12-20';
+export const NEAR_EXPIRY_DAYS = 7;
+
+export function getDaysUntilExpiry(expiryDate: string, refIso = REFERENCE_TODAY_ISO): number {
+  const exp = new Date(`${expiryDate}T00:00:00`);
+  const ref = new Date(`${refIso}T00:00:00`);
+  return Math.round((exp.getTime() - ref.getTime()) / 86400000);
+}
+
+export function getNearestExpiringBatch(product: Product): (ProductBatch & { daysLeft: number }) | null {
+  const active = (product.batches ?? [])
+    .filter((b) => b.qty_on_hand > 0)
+    .map((b) => ({ ...b, daysLeft: getDaysUntilExpiry(b.expiry_date) }))
+    .sort((a, b) => a.daysLeft - b.daysLeft);
+  return active[0] ?? null;
 }
 
 export const PRODUCT_LOCATIONS: readonly ProductLocation[] = ['Kho', 'Kệ'];
@@ -128,24 +167,126 @@ const img = (id: string) =>
   `https://images.pexels.com/photos/${id}/pexels-photo-${id}.jpeg?auto=compress&cs=tinysrgb&h=650&w=940`;
 
 export const MOCK_PRODUCTS: Product[] = [
-  { id: 'p01', sku: 'MM-0001', barcode: '8934563100012', name: 'Sữa tươi Vinamilk 180ml', unit: 'hộp', costPrice: 5200, sellPrice: 6500, stock: 120, minStock: 30, location: 'Kệ', category: 'Sữa & Trứng', image: img('14534512') },
-  { id: 'p02', sku: 'MM-0002', barcode: '8934563100029', name: 'Mì Hảo Hảo tôm chua cay', unit: 'gói', costPrice: 3600, sellPrice: 4500, stock: 240, minStock: 50, location: 'Kho', category: 'Gia vị', image: img('28947809') },
-  { id: 'p03', sku: 'MM-0003', barcode: '8934563100036', name: 'Coca-Cola 330ml', unit: 'lon', costPrice: 7200, sellPrice: 9000, stock: 84, minStock: 40, location: 'Kệ', category: 'Đồ uống', image: img('9149417') },
-  { id: 'p04', sku: 'MM-0004', barcode: '8934563100043', name: 'Trứng gà ta (lốc 10 quả)', unit: 'lốc', costPrice: 26000, sellPrice: 32000, stock: 15, minStock: 10, location: 'Kệ', category: 'Sữa & Trứng', image: img('31458842') },
-  { id: 'p05', sku: 'MM-0005', barcode: '8934563100050', name: 'Sữa chua nếp cẩm Vinamilk', unit: 'hộp', costPrice: 6000, sellPrice: 7500, stock: 60, minStock: 20, location: 'Kệ', category: 'Sữa & Trứng', image: img('7451957') },
+  {
+    id: 'p01', sku: 'MM-0001', barcode: '8934563100012', name: 'Sữa tươi Vinamilk 180ml', unit: 'hộp',
+    costPrice: 5200, sellPrice: 6500, stock: 120, minStock: 30, location: 'Kệ', category: 'Sữa & Trứng', image: img('14534512'),
+    product_barcodes: [
+      { barcode: '8934563100012', unit_name: 'hộp', conversion_factor: 1 },
+      { barcode: '8934563100013', unit_name: 'lốc 4', conversion_factor: 4, sell_price_override: 25000 },
+      { barcode: '8934563100014', unit_name: 'thùng 48', conversion_factor: 48, sell_price_override: 295000 },
+    ],
+    batches: [
+      { id: 'b01-1', batch_code: 'LO-VNM-2212', product_id: 'p01', expiry_date: '2026-12-22', qty_on_hand: 24, discount_percent_override: 30 },
+      { id: 'b01-2', batch_code: 'LO-VNM-0327', product_id: 'p01', expiry_date: '2027-03-15', qty_on_hand: 96 },
+    ],
+  },
+  {
+    id: 'p02', sku: 'MM-0002', barcode: '8934563100029', name: 'Mì Hảo Hảo tôm chua cay', unit: 'gói',
+    costPrice: 3600, sellPrice: 4500, stock: 240, minStock: 50, location: 'Kho', category: 'Gia vị', image: img('28947809'),
+    product_barcodes: [
+      { barcode: '8934563100029', unit_name: 'gói', conversion_factor: 1 },
+      { barcode: '8934563100030', unit_name: 'thùng 30', conversion_factor: 30, sell_price_override: 129000 },
+    ],
+  },
+  {
+    id: 'p03', sku: 'MM-0003', barcode: '8934563100036', name: 'Coca-Cola 330ml', unit: 'lon',
+    costPrice: 7200, sellPrice: 9000, stock: 84, minStock: 40, location: 'Kệ', category: 'Đồ uống', image: img('9149417'),
+    product_barcodes: [
+      { barcode: '8934563100036', unit_name: 'lon', conversion_factor: 1 },
+      { barcode: '8934563100037', unit_name: 'lốc 6', conversion_factor: 6, sell_price_override: 52000 },
+      { barcode: '8934563100038', unit_name: 'thùng 24', conversion_factor: 24, sell_price_override: 205000 },
+    ],
+  },
+  {
+    id: 'p04', sku: 'MM-0004', barcode: '8934563100043', name: 'Trứng gà ta (lốc 10 quả)', unit: 'lốc',
+    costPrice: 26000, sellPrice: 32000, stock: 15, minStock: 10, location: 'Kệ', category: 'Sữa & Trứng', image: img('31458842'),
+    batches: [
+      { id: 'b04-1', batch_code: 'LO-TG-2312', product_id: 'p04', expiry_date: '2026-12-23', qty_on_hand: 5, discount_percent_override: 15 },
+      { id: 'b04-2', batch_code: 'LO-TG-0127', product_id: 'p04', expiry_date: '2027-01-05', qty_on_hand: 10 },
+    ],
+  },
+  {
+    id: 'p05', sku: 'MM-0005', barcode: '8934563100050', name: 'Sữa chua nếp cẩm Vinamilk', unit: 'hộp',
+    costPrice: 6000, sellPrice: 7500, stock: 60, minStock: 20, location: 'Kệ', category: 'Sữa & Trứng', image: img('7451957'),
+    batches: [
+      { id: 'b05-1', batch_code: 'LO-SC-2412', product_id: 'p05', expiry_date: '2026-12-24', qty_on_hand: 16, discount_percent_override: 25 },
+      { id: 'b05-2', batch_code: 'LO-SC-0127', product_id: 'p05', expiry_date: '2027-01-12', qty_on_hand: 44 },
+    ],
+  },
   { id: 'p06', sku: 'MM-0006', barcode: '8934563100067', name: 'Nước mắm Nam Ngư 500ml', unit: 'chai', costPrice: 19200, sellPrice: 24000, stock: 9, minStock: 15, location: 'Kệ', category: 'Gia vị', image: img('40280677') },
   { id: 'p07', sku: 'MM-0007', barcode: '8934563100074', name: 'Bánh Chocopie hộp 12', unit: 'hộp', costPrice: 44000, sellPrice: 55000, stock: 36, minStock: 12, location: 'Kho', category: 'Bánh kẹo', image: img('15225307') },
   { id: 'p08', sku: 'MM-0008', barcode: '8934563100081', name: 'Dầu ăn Tường An 1L', unit: 'chai', costPrice: 34000, sellPrice: 42000, stock: 5, minStock: 15, location: 'Kệ', category: 'Gia vị', image: img('6937407') },
   { id: 'p09', sku: 'MM-0009', barcode: '8934563100098', name: 'Kem đánh răng P/S 180g', unit: 'tuýp', costPrice: 22000, sellPrice: 28000, stock: 48, minStock: 10, location: 'Kho', category: 'Gia dụng', image: img('5217889') },
-  { id: 'p10', sku: 'MM-0010', barcode: '8934563100104', name: 'Nước suối Aquafina 500ml', unit: 'chai', costPrice: 3800, sellPrice: 5000, stock: 180, minStock: 60, location: 'Kho', category: 'Đồ uống', image: img('5860659') },
+  {
+    id: 'p10', sku: 'MM-0010', barcode: '8934563100104', name: 'Nước suối Aquafina 500ml', unit: 'chai',
+    costPrice: 3800, sellPrice: 5000, stock: 180, minStock: 60, location: 'Kho', category: 'Đồ uống', image: img('5860659'),
+    product_barcodes: [
+      { barcode: '8934563100104', unit_name: 'chai', conversion_factor: 1 },
+      { barcode: '8934563100105', unit_name: 'lốc 6', conversion_factor: 6, sell_price_override: 28000 },
+      { barcode: '8934563100106', unit_name: 'thùng 24', conversion_factor: 24, sell_price_override: 108000 },
+    ],
+  },
   { id: 'p11', sku: 'MM-0011', barcode: '8934563100111', name: 'Xà phòng Lifebuoy 80g', unit: 'viên', costPrice: 10500, sellPrice: 13500, stock: 3, minStock: 15, location: 'Kho', category: 'Gia dụng', image: img('10566513') },
-  { id: 'p12', sku: 'MM-0012', barcode: '8934563100128', name: 'Cà phê sữa G7 3in1', unit: 'gói', costPrice: 6300, sellPrice: 8000, stock: 95, minStock: 30, location: 'Kệ', category: 'Đồ uống', image: img('31763559') },
-  { id: 'p13', sku: 'MM-0013', barcode: '8934563100135', name: 'Bánh quy Danish hộp thiếc', unit: 'hộp', costPrice: 100000, sellPrice: 125000, stock: 18, minStock: 8, location: 'Kho', category: 'Bánh kẹo', image: img('5878306') },
+  {
+    id: 'p12', sku: 'MM-0012', barcode: '8934563100128', name: 'Cà phê sữa G7 3in1', unit: 'gói',
+    costPrice: 6300, sellPrice: 8000, stock: 95, minStock: 30, location: 'Kệ', category: 'Đồ uống', image: img('31763559'),
+    product_barcodes: [
+      { barcode: '8934563100128', unit_name: 'gói', conversion_factor: 1 },
+      { barcode: '8934563100129', unit_name: 'hộp 18', conversion_factor: 18, sell_price_override: 135000 },
+    ],
+  },
+  {
+    id: 'p13', sku: 'MM-0013', barcode: '8934563100135', name: 'Bánh quy Danish hộp thiếc', unit: 'hộp',
+    costPrice: 100000, sellPrice: 125000, stock: 18, minStock: 8, location: 'Kho', category: 'Bánh kẹo', image: img('5878306'),
+    batches: [
+      { id: 'b13-1', batch_code: 'LO-DN-2612', product_id: 'p13', expiry_date: '2026-12-26', qty_on_hand: 6, discount_percent_override: 20 },
+      { id: 'b13-2', batch_code: 'LO-DN-0627', product_id: 'p13', expiry_date: '2027-06-30', qty_on_hand: 12 },
+    ],
+  },
   { id: 'p14', sku: 'MM-0014', barcode: '8934563100142', name: 'Bánh Oreo 137g', unit: 'gói', costPrice: 9000, sellPrice: 11500, stock: 72, minStock: 25, location: 'Kệ', category: 'Bánh kẹo', image: img('28942361') },
   { id: 'p15', sku: 'MM-0015', barcode: '8934563100159', name: 'Nước tương Nam Dương 500ml', unit: 'chai', costPrice: 14800, sellPrice: 18500, stock: 40, minStock: 15, location: 'Kho', category: 'Gia vị', image: img('29021368') },
   { id: 'p16', sku: 'MM-0016', barcode: '8934563100166', name: 'Nước rửa chén Sunlight 800g', unit: 'chai', costPrice: 30500, sellPrice: 38000, stock: 26, minStock: 10, location: 'Kho', category: 'Gia dụng', image: img('5217887') },
   { id: 'p17', sku: 'MM-0017', barcode: '8934563100173', name: 'Rau muống sạch 300g', unit: 'bó', costPrice: 6500, sellPrice: 9000, stock: 34, minStock: 15, location: 'Kệ', category: 'Tươi sống', image: img('33214226') },
   { id: 'p18', sku: 'MM-0018', barcode: '8934563100180', name: 'Cà chua Đà Lạt 500g', unit: 'túi', costPrice: 11500, sellPrice: 16000, stock: 0, minStock: 15, location: 'Kệ', category: 'Tươi sống', image: img('37321079') },
+  /* Quick-key (PLU) & weighable items without standard barcode */
+  {
+    id: 'p19', sku: 'PLU01', barcode: 'PLU01', name: 'Quẩy nóng', unit: 'cái',
+    costPrice: 3000, sellPrice: 5000, stock: 80, minStock: 15, location: 'Kệ', category: 'Bánh kẹo', image: img('2135'),
+    is_pos_quick_key: true, quick_key_order: 1, is_weighable: false,
+  },
+  {
+    id: 'p20', sku: 'PLU02', barcode: 'PLU02', name: 'Thịt ba rọi heo', unit: 'lạng',
+    costPrice: 11000, sellPrice: 14500, stock: 48.5, minStock: 10, location: 'Kệ', category: 'Tươi sống', image: img('618775'),
+    is_pos_quick_key: true, quick_key_order: 2, is_weighable: true,
+    batches: [
+      { id: 'b20-1', batch_code: 'LO-BR-2112', product_id: 'p20', expiry_date: '2026-12-21', qty_on_hand: 12.5, discount_percent_override: 20 },
+      { id: 'b20-2', batch_code: 'LO-BR-2312', product_id: 'p20', expiry_date: '2026-12-23', qty_on_hand: 36 },
+    ],
+  },
+  {
+    id: 'p21', sku: 'PLU03', barcode: 'PLU03', name: 'Rau cải ngọt tươi', unit: 'lạng',
+    costPrice: 2200, sellPrice: 3500, stock: 32, minStock: 8, location: 'Kệ', category: 'Tươi sống', image: img('33214226'),
+    is_pos_quick_key: true, quick_key_order: 3, is_weighable: true,
+  },
+  {
+    id: 'p22', sku: 'PLU04', barcode: 'PLU04', name: 'Túi đá viên sạch 2kg', unit: 'túi',
+    costPrice: 6000, sellPrice: 10000, stock: 40, minStock: 10, location: 'Kệ', category: 'Đồ uống', image: img('5860659'),
+    is_pos_quick_key: true, quick_key_order: 4, is_weighable: false,
+  },
+  {
+    id: 'p23', sku: 'PLU05', barcode: 'PLU05', name: 'Bánh mì nóng', unit: 'ổ',
+    costPrice: 2500, sellPrice: 4000, stock: 50, minStock: 10, location: 'Kệ', category: 'Bánh kẹo', image: img('1775043'),
+    is_pos_quick_key: true, quick_key_order: 5, is_weighable: false,
+  },
+  {
+    id: 'p24', sku: 'PLU06', barcode: 'PLU06', name: 'Nho xanh không hạt', unit: 'lạng',
+    costPrice: 13500, sellPrice: 18000, stock: 26.5, minStock: 5, location: 'Kệ', category: 'Tươi sống', image: img('708777'),
+    is_pos_quick_key: true, quick_key_order: 6, is_weighable: true,
+    batches: [
+      { id: 'b24-1', batch_code: 'LO-NX-2212', product_id: 'p24', expiry_date: '2026-12-22', qty_on_hand: 6.5, discount_percent_override: 35 },
+      { id: 'b24-2', batch_code: 'LO-NX-2812', product_id: 'p24', expiry_date: '2026-12-28', qty_on_hand: 20 },
+    ],
+  },
 ];
 
 /* ---------- Customers ---------- */
@@ -164,6 +305,7 @@ export interface Customer {
   orders: number;
   lastPurchase: string;
   debt: number;
+  credit_limit: number;
   tier: Tier;
 }
 
@@ -176,18 +318,19 @@ export const WALK_IN_CUSTOMER: Customer = {
   orders: 0,
   lastPurchase: '—',
   debt: 0,
+  credit_limit: 0,
   tier: 'Thân thiết',
 };
 
 export const MOCK_CUSTOMERS: Customer[] = [
-  { id: 'KH-0121', name: 'Lê Thị Hồng', phone: '0903 552 118', points: 1240, totalSpent: 8420000, orders: 46, lastPurchase: '18/12/2026', debt: 0, tier: 'Vàng' },
-  { id: 'KH-0122', name: 'Phạm Văn Tùng', phone: '0918 774 305', points: 860, totalSpent: 5230000, orders: 31, lastPurchase: '18/12/2026', debt: 0, tier: 'Bạc' },
-  { id: 'KH-0123', name: 'Vũ Ngọc Lan', phone: '0977 213 649', points: 540, totalSpent: 3180000, orders: 22, lastPurchase: '18/12/2026', debt: 0, tier: 'Bạc' },
-  { id: 'KH-0124', name: 'Đặng Minh Quân', phone: '0905 990 127', points: 210, totalSpent: 1240000, orders: 11, lastPurchase: '18/12/2026', debt: 145000, tier: 'Thân thiết' },
-  { id: 'KH-0125', name: 'Trần Quốc Bảo', phone: '0934 448 902', points: 95, totalSpent: 560000, orders: 6, lastPurchase: '17/12/2026', debt: 0, tier: 'Thân thiết' },
-  { id: 'KH-0126', name: 'Ngô Thanh Hà', phone: '0987 651 240', points: 1580, totalSpent: 11200000, orders: 58, lastPurchase: '19/12/2026', debt: 0, tier: 'Kim cương' },
-  { id: 'KH-0127', name: 'Bùi Anh Khoa', phone: '0922 330 518', points: 320, totalSpent: 1890000, orders: 14, lastPurchase: '15/12/2026', debt: 0, tier: 'Bạc' },
-  { id: 'KH-0128', name: 'Hoàng Mỹ Dung', phone: '0901 845 773', points: 60, totalSpent: 340000, orders: 3, lastPurchase: '19/12/2026', debt: 0, tier: 'Thân thiết' },
+  { id: 'KH-0121', name: 'Lê Thị Hồng', phone: '0903 552 118', points: 1240, totalSpent: 8420000, orders: 46, lastPurchase: '18/12/2026', debt: 0, credit_limit: 2000000, tier: 'Vàng' },
+  { id: 'KH-0122', name: 'Phạm Văn Tùng', phone: '0918 774 305', points: 860, totalSpent: 5230000, orders: 31, lastPurchase: '18/12/2026', debt: 0, credit_limit: 1500000, tier: 'Bạc' },
+  { id: 'KH-0123', name: 'Vũ Ngọc Lan', phone: '0977 213 649', points: 540, totalSpent: 3180000, orders: 22, lastPurchase: '18/12/2026', debt: 0, credit_limit: 1000000, tier: 'Bạc' },
+  { id: 'KH-0124', name: 'Đặng Minh Quân', phone: '0905 990 127', points: 210, totalSpent: 1240000, orders: 11, lastPurchase: '18/12/2026', debt: 145000, credit_limit: 500000, tier: 'Thân thiết' },
+  { id: 'KH-0125', name: 'Trần Quốc Bảo', phone: '0934 448 902', points: 95, totalSpent: 560000, orders: 6, lastPurchase: '17/12/2026', debt: 0, credit_limit: 300000, tier: 'Thân thiết' },
+  { id: 'KH-0126', name: 'Ngô Thanh Hà', phone: '0987 651 240', points: 1580, totalSpent: 11200000, orders: 58, lastPurchase: '19/12/2026', debt: 0, credit_limit: 5000000, tier: 'Kim cương' },
+  { id: 'KH-0127', name: 'Bùi Anh Khoa', phone: '0922 330 518', points: 320, totalSpent: 1890000, orders: 14, lastPurchase: '15/12/2026', debt: 0, credit_limit: 800000, tier: 'Bạc' },
+  { id: 'KH-0128', name: 'Hoàng Mỹ Dung', phone: '0901 845 773', points: 60, totalSpent: 340000, orders: 3, lastPurchase: '19/12/2026', debt: 0, credit_limit: 0, tier: 'Thân thiết' },
 ];
 
 /* ---------- Orders ---------- */
@@ -210,13 +353,14 @@ export const ORDER_STATUSES: readonly OrderStatus[] = [
 ];
 
 export type OrderChannel = 'POS' | 'Đặt trước';
-export type PaymentMethod = 'Tiền mặt' | 'Chuyển khoản/QR' | 'Thẻ' | 'Ví điện tử';
+export type PaymentMethod = 'Tiền mặt' | 'Chuyển khoản/QR' | 'Thẻ' | 'Ví điện tử' | 'Ghi nợ';
 
 export const PAYMENT_METHODS: readonly PaymentMethod[] = [
   'Tiền mặt',
   'Chuyển khoản/QR',
   'Thẻ',
   'Ví điện tử',
+  'Ghi nợ',
 ];
 
 export interface OrderItem {
@@ -224,6 +368,11 @@ export interface OrderItem {
   name: string;
   qty: number;
   price: number;
+  unit_name?: string;
+  conversion_factor?: number;
+  batch_id?: string;
+  batch_code?: string;
+  discount_percent_override?: number;
   discount?: number;
   note?: string;
 }
@@ -233,6 +382,7 @@ export interface OrderPaymentRecord {
   method: PaymentMethod;
   amount: number;
   note: string;
+  transaction_ref?: string;
 }
 
 export interface AuditEntry {
@@ -709,6 +859,7 @@ export const PAYMENT_METHOD_COLORS: Record<PaymentMethod, string> = {
   'Chuyển khoản/QR': '#0284c7',
   'Ví điện tử': '#d97706',
   'Thẻ': '#64748b',
+  'Ghi nợ': '#e11d48',
 };
 
 export const MOCK_STAFF_WEIGHTS: { userId: string; share: number }[] = [

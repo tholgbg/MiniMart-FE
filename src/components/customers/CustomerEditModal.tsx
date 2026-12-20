@@ -21,6 +21,7 @@ export default function CustomerEditModal({
       orders: 0,
       lastPurchase: '—',
       debt: 0,
+      credit_limit: 0,
       tier: 'Thân thiết',
     },
   );
@@ -95,6 +96,17 @@ export default function CustomerEditModal({
                 <option key={tier} value={tier}>{tier}</option>
               ))}
             </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Hạn mức ghi nợ (đ)</label>
+            <input
+              type="number"
+              min={0}
+              step={100000}
+              value={form.credit_limit}
+              onChange={(e) => set('credit_limit', Math.max(0, Number(e.target.value) || 0))}
+              className="w-full h-10 rounded-lg border border-slate-200 px-3 text-sm tabular-nums focus:outline-none focus:border-emerald-500"
+            />
           </div>
 
           {error && <p className="text-sm text-rose-600">{error}</p>}

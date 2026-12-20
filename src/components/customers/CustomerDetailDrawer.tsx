@@ -87,7 +87,7 @@ export default function CustomerDetailDrawer({
               ['Hạng thành viên', customer.tier],
               ['Số đơn hàng', `${customer.orders} đơn`],
               ['Lần mua gần nhất', customer.lastPurchase],
-              ['Công nợ', customer.debt > 0 ? formatVND(customer.debt) : 'Không có'],
+              ['Công nợ', `${customer.debt > 0 ? formatVND(customer.debt) : 'Không có'} / ${formatVND(customer.credit_limit)}`],
             ].map(([k, v]) => (
               <div key={k}>
                 <dt className="text-xs text-slate-400">{k}</dt>

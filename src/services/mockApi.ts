@@ -26,9 +26,11 @@ import {
   type Order,
   type OrderChannel,
   type OrderItem,
+  type OrderPaymentRecord,
   type OrderStatus,
   type PaymentMethod,
   type Product,
+  type ProductBarcode,
   type Role,
   type ShiftInfo,
   type StockMovement,
@@ -43,7 +45,7 @@ import {
 
 /* ---------- Config & Storage ---------- */
 
-const STORAGE_KEY = 'minimart_mock_db_v1';
+const STORAGE_KEY = 'minimart_mock_db_v2';
 
 export interface MockApiConfig {
   /** Minimum simulated latency in ms (default: 200) */
@@ -316,7 +318,8 @@ export async function getProducts(filters: ProductFilters = {}): Promise<Product
         return (
           p.name.toLowerCase().includes(q) ||
           p.sku.toLowerCase().includes(q) ||
-          p.barcode.toLowerCase().includes(q)
+          p.barcode.toLowerCase().includes(q) ||
+          (p.product_barcodes ?? []).some((pb) => pb.barcode.toLowerCase().includes(q))
         );
       }
       return true;
@@ -324,15 +327,36 @@ export async function getProducts(filters: ProductFilters = {}): Promise<Product
   });
 }
 
-export async function findProductByBarcode(code: string): Promise<Product | null> {
+export interface BarcodeLookupResult {
+  product: Product;
+  matchedBarcode: ProductBarcode | null;
+}
+
+export async function findProductByBarcode(code: string): Promise<BarcodeLookupResult | null> {
   return request(() => {
     const normalized = code.trim().toLowerCase();
     if (!normalized) return null;
-    return (
+
+    // 1. Check multi-unit product_barcodes first
+    for (const p of db.products) {
+      const match = (p.product_barcodes ?? []).find(
+        (pb) => pb.barcode.toLowerCase() === normalized,
+      );
+      if (match) {
+        return { product: p, matchedBarcode: match };
+      }
+    }
+
+    // 2. Fallback to base barcode or SKU (including PLU01, etc.)
+    const found =
       db.products.find(
         (p) => p.barcode.toLowerCase() === normalized || p.sku.toLowerCase() === normalized,
-      ) ?? null
-    );
+      ) ?? null;
+
+    if (!found) return null;
+    const defaultUnit =
+      (found.product_barcodes ?? []).find((pb) => pb.conversion_factor === 1) ?? null;
+    return { product: found, matchedBarcode: defaultUnit };
   });
 }
 
@@ -451,6 +475,13 @@ export async function getOrderById(id: string): Promise<Order | null> {
   return request(() => db.orders.find((o) => o.id === id) ?? null);
 }
 
+export interface CreateOrderPaymentLine {
+  method: PaymentMethod;
+  amount: number;
+  transaction_ref?: string;
+  note?: string;
+}
+
 export interface CreateOrderPayload {
   customerId: string;
   channel?: OrderChannel;
@@ -458,10 +489,15 @@ export interface CreateOrderPayload {
   discount: number;
   pointsUsedCount?: number;
   payment: PaymentMethod;
+  payments?: CreateOrderPaymentLine[];
   cashReceived?: number;
   status?: 'Hoàn tất' | 'Chờ thanh toán';
   note?: string;
   actorRole?: Role;
+}
+
+function roundQty(v: number): number {
+  return Math.round(v * 1000) / 1000;
 }
 
 export async function createOrder(payload: CreateOrderPayload): Promise<Order> {
@@ -479,35 +515,131 @@ export async function createOrder(payload: CreateOrderPayload): Promise<Order> {
       (db.currentUserId && db.users.find((u) => u.id === db.currentUserId)) ||
       findActiveUserByRole(payload.actorRole ?? 'SALE');
 
-    const subtotal = payload.items.reduce((s, i) => s + i.price * i.qty, 0);
+    const subtotal = Math.round(payload.items.reduce((s, i) => s + i.price * i.qty, 0));
     const pointsUsedCount = Math.min(
       Math.max(0, Math.floor(payload.pointsUsedCount ?? 0)),
       customer.id === WALKIN_ID ? 0 : customer.points,
     );
     const pointsUsedAmount = Math.min(pointsUsedCount * pointRate, Math.max(0, subtotal - payload.discount));
-    const total = Math.max(0, subtotal - payload.discount - pointsUsedAmount);
+    const total = Math.max(0, Math.round(subtotal - payload.discount - pointsUsedAmount));
     const pointsEarned =
       status === 'Hoàn tất' && customer.id !== WALKIN_ID ? Math.floor(total / pointRate) : 0;
 
-    // Validate & deduct stock when order is finalized
+    // Validate multi-line order_payments
+    const nowTime = nowTimeVN();
+    let paymentRecords: OrderPaymentRecord[] = [];
+    let primaryMethod: PaymentMethod = payload.payment;
+    let creditAmount = 0;
+
+    if (status === 'Hoàn tất') {
+      const rawLines: CreateOrderPaymentLine[] =
+        payload.payments && payload.payments.length > 0
+          ? payload.payments.filter((p) => p.amount > 0)
+          : [
+              {
+                method: payload.payment,
+                amount: payload.payment === 'Tiền mặt' && typeof payload.cashReceived === 'number'
+                  ? payload.cashReceived
+                  : total,
+                note: payload.note,
+              },
+            ];
+
+      const paidSum = rawLines.reduce((s, p) => s + Math.round(p.amount), 0);
+      if (paidSum < total) {
+        throw new Error(
+          `Chưa đủ tiền thanh toán — còn thiếu ${(total - paidSum).toLocaleString('vi-VN')}đ`,
+        );
+      }
+
+      // Check VietQR transaction_ref
+      for (const line of rawLines) {
+        if (line.method === 'Chuyển khoản/QR' && !(line.transaction_ref ?? '').trim()) {
+          throw new Error('Vui lòng nhập mã giao dịch VietQR (transaction_ref)');
+        }
+      }
+
+      // Check customer credit_limit for debt payments
+      creditAmount = rawLines
+        .filter((p) => p.method === 'Ghi nợ')
+        .reduce((s, p) => s + Math.round(p.amount), 0);
+
+      if (creditAmount > 0) {
+        if (customer.id === WALKIN_ID) {
+          throw new Error('Khách lẻ không thể ghi nợ — vui lòng chọn khách quen');
+        }
+        const remaining = Math.max(0, customer.credit_limit - customer.debt);
+        if (customer.debt + creditAmount > customer.credit_limit) {
+          throw new Error(
+            `Vượt hạn mức ghi nợ của ${customer.name} (còn ${remaining.toLocaleString('vi-VN')}đ / hạn mức ${customer.credit_limit.toLocaleString('vi-VN')}đ)`,
+          );
+        }
+      }
+
+      primaryMethod = rawLines[0]?.method ?? payload.payment;
+      const changeTotal = Math.max(0, paidSum - total);
+
+      paymentRecords = rawLines.map((line, idx) => {
+        const isLastCash =
+          line.method === 'Tiền mặt' &&
+          changeTotal > 0 &&
+          idx === rawLines.map((l) => l.method).lastIndexOf('Tiền mặt');
+        const netAmount = Math.round(line.amount) - (isLastCash ? changeTotal : 0);
+        const note =
+          line.note ??
+          (line.method === 'Tiền mặt' && changeTotal > 0 && isLastCash
+            ? `Khách đưa ${Math.round(line.amount).toLocaleString('vi-VN')}đ — thối ${changeTotal.toLocaleString('vi-VN')}đ`
+            : line.method === 'Chuyển khoản/QR'
+              ? `VietQR — mã GD: ${line.transaction_ref?.trim()}`
+              : line.method === 'Ghi nợ'
+                ? `Ghi nợ vào tài khoản ${customer.name}`
+                : `Thanh toán ${line.method}`);
+        return {
+          time: nowTime,
+          method: line.method,
+          amount: Math.max(0, netAmount),
+          note,
+          transaction_ref: line.transaction_ref?.trim() || undefined,
+        };
+      });
+    }
+
+    // Validate & deduct stock (supporting conversion_factor, decimal weighable qty & batch qty_on_hand)
     if (status === 'Hoàn tất') {
       for (const item of payload.items) {
         const product = db.products.find((p) => p.id === item.productId);
-        if (product) {
-          if (product.stock < item.qty) {
-            throw new Error(`Sản phẩm "${product.name}" chỉ còn ${product.stock} ${product.unit} trong kho`);
+        if (!product) continue;
+        const baseQty = roundQty(item.qty * (item.conversion_factor ?? 1));
+        if (product.stock + 1e-6 < baseQty) {
+          throw new Error(
+            `Sản phẩm "${product.name}" chỉ còn ${product.stock.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${product.unit} trong kho`,
+          );
+        }
+        if (item.batch_id) {
+          const batch = (product.batches ?? []).find((b) => b.id === item.batch_id);
+          if (batch && batch.qty_on_hand + 1e-6 < baseQty) {
+            throw new Error(
+              `Lô ${batch.batch_code} chỉ còn ${batch.qty_on_hand.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${product.unit}`,
+            );
           }
         }
       }
+
       for (const item of payload.items) {
         const product = db.products.find((p) => p.id === item.productId);
-        if (product) {
-          product.stock = Math.max(0, product.stock - item.qty);
+        if (!product) continue;
+        const baseQty = roundQty(item.qty * (item.conversion_factor ?? 1));
+        product.stock = Math.max(0, roundQty(product.stock - baseQty));
+        if (item.batch_id) {
+          const batch = (product.batches ?? []).find((b) => b.id === item.batch_id);
+          if (batch) {
+            batch.qty_on_hand = Math.max(0, roundQty(batch.qty_on_hand - baseQty));
+          }
         }
       }
     }
 
-    // Update customer points & lifetime stats
+    // Update customer points, debt & lifetime stats
     if (status === 'Hoàn tất' && customer.id !== WALKIN_ID) {
       const target = db.customers.find((c) => c.id === customer.id);
       if (target) {
@@ -515,29 +647,36 @@ export async function createOrder(payload: CreateOrderPayload): Promise<Order> {
         target.totalSpent += total;
         target.orders += 1;
         target.lastPurchase = todayVN();
+        if (creditAmount > 0) {
+          target.debt += creditAmount;
+        }
         target.tier = tierForSpent(target.totalSpent, db.settings);
       }
     }
 
     const seq = 383 + db.orders.length;
-    const nowTime = nowTimeVN();
     const today = todayVN();
     const orderId = `HD-${today.slice(8, 10)}${today.slice(3, 5)}-${String(seq).padStart(4, '0')}`;
 
-    const paymentNote =
-      payload.payment === 'Tiền mặt' && typeof payload.cashReceived === 'number'
-        ? `Khách đưa ${payload.cashReceived.toLocaleString('vi-VN')}đ — thối ${Math.max(0, payload.cashReceived - total).toLocaleString('vi-VN')}đ`
-        : payload.note ?? `Thanh toán ${payload.payment}`;
+    const paymentSummary = paymentRecords
+      .map(
+        (p) =>
+          `${p.method} ${p.amount.toLocaleString('vi-VN')}đ${p.transaction_ref ? ` (ref: ${p.transaction_ref})` : ''}`,
+      )
+      .join(' + ');
 
     const auditLog =
       status === 'Hoàn tất'
         ? [
             { time: nowTime, actor: actor.name, action: 'Tạo đơn tại quầy POS' },
-            { time: nowTime, actor: actor.name, action: `Thanh toán ${payload.payment} — ${total.toLocaleString('vi-VN')}đ` },
+            { time: nowTime, actor: actor.name, action: `Thanh toán: ${paymentSummary}` },
+            ...(creditAmount > 0
+              ? [{ time: nowTime, actor: 'Hệ thống', action: `Ghi nợ +${creditAmount.toLocaleString('vi-VN')}đ cho ${customer.name}` }]
+              : []),
             ...(pointsEarned > 0
               ? [{ time: nowTime, actor: 'Hệ thống', action: `Cộng +${pointsEarned} điểm cho ${customer.name}` }]
               : []),
-            { time: nowTime, actor: 'Hệ thống', action: 'Tự động trừ tồn kho, hoàn tất đơn hàng' },
+            { time: nowTime, actor: 'Hệ thống', action: 'Tự động trừ tồn kho (gồm lô & quy cách), hoàn tất đơn hàng' },
           ]
         : [
             { time: nowTime, actor: actor.name, action: 'Tạo đơn — lưu tạm chờ thanh toán' },
@@ -559,9 +698,9 @@ export async function createOrder(payload: CreateOrderPayload): Promise<Order> {
       pointsUsed: pointsUsedAmount,
       pointsEarned,
       total,
-      payment: payload.payment,
+      payment: primaryMethod,
       status,
-      payments: status === 'Hoàn tất' ? [{ time: nowTime, method: payload.payment, amount: total, note: paymentNote }] : [],
+      payments: paymentRecords,
       auditLog,
     };
 
@@ -624,13 +763,25 @@ export async function refundOrCancelOrder(
     order.status = wasFinalized ? 'Hoàn tiền' : 'Đã hủy';
 
     if (wasFinalized) {
-      // Restore stock
+      // Restore stock (with conversion_factor & batch qty_on_hand)
       for (const item of order.items) {
         const product = db.products.find((p) => p.id === item.productId);
         if (product) {
-          product.stock += item.qty;
+          const baseQty = roundQty(item.qty * (item.conversion_factor ?? 1));
+          product.stock = roundQty(product.stock + baseQty);
+          if (item.batch_id) {
+            const batch = (product.batches ?? []).find((b) => b.id === item.batch_id);
+            if (batch) {
+              batch.qty_on_hand = roundQty(batch.qty_on_hand + baseQty);
+            }
+          }
         }
       }
+
+      // Calculate debt paid on this order to reverse on customer
+      const debtPaid = order.payments
+        .filter((p) => p.method === 'Ghi nợ' && p.amount > 0)
+        .reduce((s, p) => s + p.amount, 0);
 
       // Record negative refund payment
       const paidMethod = order.payments[0]?.method ?? order.payment;
@@ -643,7 +794,7 @@ export async function refundOrCancelOrder(
         });
       }
 
-      // Reverse customer loyalty points & spend
+      // Reverse customer loyalty points, spend & debt
       if (order.customerId !== WALKIN_ID) {
         const customer = db.customers.find((c) => c.id === order.customerId);
         if (customer) {
@@ -652,6 +803,9 @@ export async function refundOrCancelOrder(
           customer.points = Math.max(0, customer.points - order.pointsEarned + usedPointsCount);
           customer.totalSpent = Math.max(0, customer.totalSpent - order.total);
           customer.orders = Math.max(0, customer.orders - 1);
+          if (debtPaid > 0) {
+            customer.debt = Math.max(0, customer.debt - debtPaid);
+          }
           customer.tier = tierForSpent(customer.totalSpent, db.settings);
         }
       }
